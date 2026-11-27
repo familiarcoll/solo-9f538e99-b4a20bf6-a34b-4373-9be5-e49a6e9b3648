@@ -197,22 +197,92 @@ replay after switch        : -> rev=#5 v3 cpu_frames=120
 
 ---
 
+## 5b. 单组试算与单组发布（分段树预算汇总）
+
+值班员在 **「单组试算」页（`/group-drill`）** 选择**当前发布版的一个组**，只替换该组的
+监听表与回放流量；**组号、组数 G、硬件表项上限 H、回放 CPU 帧数上限 C 全部沿用该版本**。
+有解就列出替换后的**整张硬件表**，排序规则仍是「先表项最少、再回放 CPU 帧最少」；
+无解直接提示，且不产生新版本。未参与回放的源依旧按监听表转发（全源审计照常执行）。
+
+### 分段树与预算汇总包
+
+每个物化版本在原有整版 JSON 快照之外，额外维护（SQLite 三张新表）：
+
+- `group_details`：每个组一份**内容寻址**的明细包（该组监听行 + 回放流 + 权重），
+  单组发布只写被改组这一份，其余槽位继续引用旧哈希；
+- `budget_blobs` + `budget_packages`：分段树每个节点一份**预算汇总包**（blob 按
+  内容哈希去重，映射表按 `(revision_id, node_range)` 记录该版本该节点指向哪个 blob）；
+- `revision_manifests`：每个物化版本一行，记录组数 G、树高 `h = ⌈log₂ G⌉`、
+  槽位顺序与根包哈希，并经快照里的 `solver.base_revision_id` 串起版本链。
+
+汇总包内是该子树的 Pareto DP 表（`表项数 -> (CPU 帧, 达成该状态的完整规则)`），
+所以最终整表直接由包内规则拼出，**不需要再读任何组明细**。
+
+### 读取上限：试算不扫未改组明细
+
+改一个叶子时，除该叶子外的全部槽位能被至多 `h` 个互不相交的分段树节点覆盖
+（`budgettree.complement_cover`，即根到叶路径上跳过的兄弟子树）。因此一次试算：
+
+- 读 **1 份版本清单**；
+- 读**至多 `h = ⌈log₂ G⌉` 份未改部分的预算汇总**（独立汇总包逐份计）；
+- 不打开任何未改组的明细；
+
+合计**实读份数 ≤ ⌈log₂ G⌉ + 2**（第 2 份留给该组明细/回填场景）。页面与 JSON 都回显
+`read_actual / read_limit` 及明细计数 `read_breakdown`。
+
+**旧格式版本**（本特性之前的修订）没有这些表；对它的**首次**试算会触发一次物化
+（`grouping.materialize_revision`），这一次允许**读整版**并回填全部包，原修订行与
+活动状态不变；此后所有试算都走增量路径。
+
+### 写入上限：单组发布
+
+确认下发只重算并写入**根到叶路径上的节点**（叶子深度 + 1 份，`≤ h+1`），未改节点在该
+版本没有映射行，试算时沿 `base_revision_id` 版本链回溯到最近一次物化它的版本。路径节点
+按**自底向上**合并，确保不会误用基础版里陈旧的同路径子包。写入份数恒有
+`深度+1 ≤ h+1 ≤ 3⌈log₂ G⌉+3`，响应回显 `summaries_written / write_limit`。
+
+### 确认时的乐观并发与失败原子性
+
+- 试算结果带一次性 `trial_token`（内存登记）。确认时若活动版已不是试算所依据的版本，
+  返回 `409 active_version_changed` 并提示**重新试算**，绝不下发；
+- 设备 `Publisher.push()` 在任何本地写之前执行；下发失败只留一条 `publish_failed`
+  审计行，活动版及其全部汇总保持原样；
+- 下发成功后，新修订行、1 份组明细、路径汇总包、清单在**一个 SQLite 事务**内提交，
+  写库失败整体回滚，活动版不变；
+- 单组发布产生的新版本同样带完整整版快照，**生效后及重启后**（同一 SQLite 卷、新进程）
+  的首轮试算仍走版本链解析，读取上限不变；
+- 下发期间回放不拿发布锁，每轮仍只在开始时读一次整版快照（见上一节）。
+
+### 相关 API
+
+| 方法 | 路径 | 说明 |
+| --- | --- | --- |
+| GET | `/api/groups?revision_id=` | 该版本的组数、树高、读/写上限与槽位（首次访问物化旧版） |
+| GET | `/api/groups/<slot>?revision_id=` | 某一组当前监听/流量明细（回填表单） |
+| POST | `/api/group-trial` | `{revision_id, slot, listening, traffic}` 增量试算，回显整表与实读份数 |
+| POST | `/api/group-confirm` | `{trial_token, simulate_fail?}` 确认下发；活动版已变则 409 |
+
+---
+
 ## 6. HTTP / JSON API
 
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
 | GET | `/healthz` | 健康检查，返回活动修订 id |
-| GET | `/` `/rules` `/replay` `/revisions` `/revisions/<id>` | 服务端渲染页面 |
-| POST | `/drills` `/replay/run` `/send` | 表单提交（PRG/直接渲染错误） |
+| GET | `/` `/rules` `/replay` `/revisions` `/revisions/<id>` `/group-drill` | 服务端渲染页面 |
+| POST | `/drills` `/replay/run` `/send` `/group-drill/trial` `/group-drill/confirm` | 表单提交（PRG/直接渲染错误） |
 | GET | `/api/config?revision_id=` | 活动（或指定已发布）整份快照 |
 | POST | `/api/drills` | 求解并发布；body 可带 `"simulate_fail": true`，也可带手工 `"rules"` |
 | POST | `/api/replay` | `{}` 用快照自带流量；也可 `{"flows":[...]}` 临时回放 |
 | POST | `/api/send` | `{"source","group","revision_id"?}` 试发一帧 |
 | POST | `/api/evaluate` | 无状态评估任意 listening/rules/flows（含全源审计） |
+| GET | `/api/groups` `/api/groups/<slot>` | 分组元数据 / 单组明细（单组试算） |
+| POST | `/api/group-trial` `/api/group-confirm` | 单组增量试算 / 确认下发 |
 | GET | `/api/revisions` `/api/examples` | 审计列表 / 内置示例 |
 
 状态码约定：成功 `200/201`；输入错误 `400 invalid_input`；
-无解 `409 no_solution`；模拟发布失败 `502 publish_failed`；手工规则非法 `422 invalid_rules`。
+无解 `409 no_solution`；活动版已变 `409 active_version_changed`；
+模拟发布失败 `502 publish_failed`；手工规则非法 `422 invalid_rules`。
 错误响应都带 `active_revision_id`，便于调用方确认兜底版本。
 
 ---
@@ -227,15 +297,17 @@ workspace/
 │   ├── model.py           # payload 规范化、逐行错误收集
 │   ├── dataplane.py       # 两级匹配、单帧转发、回放统计、全源审计
 │   ├── solver.py          # 分组策略 + 硬件预算 DP
-│   ├── storage.py         # SQLite（revisions / replay_runs）
+│   ├── budgettree.py      # 分段树节点/路径/补集覆盖 + 预算汇总 DP 合并
+│   ├── grouping.py        # 整版切分组明细、清单与预算包物化（含旧版回填）
+│   ├── storage.py         # SQLite（revisions / replay_runs / 组明细 / 预算包 / 清单）
 │   ├── publisher.py       # 模拟设备下发（延迟 + 失败注入）
-│   ├── services.py        # 求解/发布事务、快照回放、试发
+│   ├── services.py        # 求解/发布事务、单组增量试算与发布、快照回放、试发
 │   ├── examples.py        # 四个演示场景 + 种子
 │   ├── routes.py          # 页面与 JSON API
-│   ├── templates/         # Jinja 页面
+│   ├── templates/         # Jinja 页面（含 group_drill.html 单组试算页）
 │   └── static/            # style.css / app.js / favicon
 ├── scripts/smoke.py       # 零依赖端到端冒烟
-├── tests/                 # 36 个 unittest（数据面/求解器/API/Web/并发）
+├── tests/                 # unittest（数据面/求解器/分段树/增量试算/API/Web/并发）
 ├── Dockerfile
 ├── compose.yaml
 ├── requirements.txt
@@ -246,15 +318,22 @@ workspace/
 
 ## 8. 实测与核对结论
 
-- `python -m unittest discover -s tests`：**36/36 通过**，覆盖
+- `python -m unittest discover -s tests`：**52/52 通过**，覆盖
   两级匹配优先级、未命中/CPU 动作、端口集合完全一致、错误规则识别、
   三/四端口组、DP 上限不可行、0 端口丢弃项、全源审计、
-  API 全流程、Web 表单、失败回滚、换版并发快照。
+  API 全流程、Web 表单、失败回滚、换版并发快照，以及
+  **分段树 `⌈log₂ G⌉` 高度/补集覆盖/路径节点、单组试算读份数 ≤ ⌈log₂ G⌉+2、
+  单组发布写份数 ≤ 3⌈log₂ G⌉+3、旧版首次物化、连续多组发布的跨版本继承、
+  陈旧确认 409、下发失败汇总不变、重启同卷首轮试算守上限**。
+- 另用随机化脚本对 `G ∈ {1,2,3,5,7,8,13,17,32,40}` 逐组替换并连续发布：
+  每次增量试算的整表都与**从零全量求解逐规则一致**，回放全部正确且守住两项上限，
+  读/写份数全程在预算内（`ALL BUDGET INVARIANTS HOLD`）。
 - 用 gunicorn（与镜像同一启动表达式）实际起服务并跑 `scripts/smoke.py`：
   **14/14 PASS**；全新 SQLite 首启播种 `revision #1`。
 - 已用真实 HTTP 调用核对：三端口任意源试发走 CPU 且端口恰为 `[1,2,3]`；
   种子回放 CPU 总数 300；无解 409 与发布失败 502 后活动版本均不变；
-  换版窗口内回放继续使用旧整份快照。
+  换版窗口内回放继续使用旧整份快照；`/api/group-trial` 回显 `read_actual/read_limit`，
+  `/api/group-confirm` 回显 `summaries_written/write_limit`，活动版变化时返回 409。
 - `compose.yaml` 已通过 YAML 解析与字段核对，healthcheck 命令在运行中的服务上实测 rc=0。
 - `git status` 中初始提交为空归档，以上均为本次新增/改动，可用 `git diff`/`git status` 核对。
 

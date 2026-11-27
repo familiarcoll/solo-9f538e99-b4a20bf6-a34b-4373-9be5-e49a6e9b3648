@@ -167,6 +167,131 @@ def revision_detail(revision_id: int):
 
 
 # ======================================================================
+# Single-group incremental drill (trial -> confirm)
+# ======================================================================
+
+@bp.get("/group-drill")
+def group_drill_page():
+    svc = service()
+    rev_id = request.args.get("revision_id", type=int)
+    active = svc.active_revision()
+    target_id = rev_id or (active["id"] if active else None)
+
+    groups = None
+    selected = None
+    group_error = None
+    if target_id is not None:
+        groups = svc.list_groups(target_id)
+        if not groups.get("ok"):
+            group_error = groups.get("message")
+            groups = None
+        else:
+            slot = request.args.get("slot", type=int)
+            if slot is None and groups["slots"]:
+                slot = 0
+            if slot is not None:
+                try:
+                    selected = svc.group_detail(target_id, slot)
+                except KeyError:
+                    group_error = f"组号 {slot} 不存在"
+                    selected = None
+    return render_template(
+        "group_drill.html", active=active, groups=groups,
+        selected=selected, target_id=target_id,
+        group_error=group_error, trial=None, trial_error=None,
+        confirm_error=None, form_prefill=None)
+
+
+@bp.post("/group-drill/trial")
+def group_drill_trial_form():
+    svc = service()
+    rev_id = request.form.get("revision_id", type=int)
+    slot = request.form.get("slot", type=int)
+    payload = _group_payload_from_form(request.form)
+    active = svc.active_revision()
+
+    if rev_id is None or slot is None:
+        return _group_drill_render(active, rev_id, slot,
+                                   trial_error="缺少版本或组号参数"), 400
+    result = svc.trial_group(rev_id, slot,
+                             payload["listening"], payload["traffic"])
+    if not result.get("ok") and result.get("code") == "no_solution":
+        return _group_drill_render(active, rev_id, slot, trial=result,
+                                   form_prefill=payload)
+    if not result.get("ok"):
+        return _group_drill_render(active, rev_id, slot,
+                                   trial_error=result.get("message"),
+                                   form_prefill=payload), 400
+    return _group_drill_render(active, rev_id, slot, trial=result,
+                               form_prefill=payload)
+
+
+@bp.post("/group-drill/confirm")
+def group_drill_confirm_form():
+    svc = service()
+    token = request.form.get("trial_token", "")
+    simulate_fail = request.form.get("simulate_fail") in ("1", "on", "true", "yes")
+    result = svc.confirm_group_publish(token, simulate_fail=simulate_fail)
+    if result.get("ok"):
+        return redirect(url_for("web.revision_detail",
+                                revision_id=result["revision_id"], new=1))
+    active = svc.active_revision()
+    status = 409 if result.get("code") == "active_version_changed" else 502
+    return _group_drill_render(
+        active, active["id"] if active else None, None,
+        confirm_error=result), status
+
+
+def _group_drill_render(active, target_id, slot, *, trial=None,
+                        trial_error=None, confirm_error=None,
+                        form_prefill=None):
+    svc = service()
+    groups = None
+    selected = None
+    group_error = None
+    if target_id is not None:
+        meta = svc.list_groups(target_id)
+        if meta.get("ok"):
+            groups = meta
+            if slot is None and groups["slots"]:
+                slot = 0
+            if slot is not None:
+                try:
+                    selected = svc.group_detail(target_id, slot)
+                except KeyError:
+                    group_error = f"组号 {slot} 不存在"
+        else:
+            group_error = meta.get("message")
+    return render_template(
+        "group_drill.html", active=active, groups=groups,
+        selected=selected, target_id=target_id, group_error=group_error,
+        trial=trial, trial_error=trial_error, confirm_error=confirm_error,
+        form_prefill=form_prefill)
+
+
+def _group_payload_from_form(form) -> dict:
+    l_src = form.getlist("g_l_source")
+    l_grp = form.getlist("g_l_group")
+    l_prt = form.getlist("g_l_ports")
+    listening = [
+        {"source": l_src[i] if i < len(l_src) else "",
+         "group": l_grp[i] if i < len(l_grp) else "",
+         "ports": l_prt[i] if i < len(l_prt) else ""}
+        for i in range(max(len(l_src), len(l_grp), len(l_prt)))
+    ]
+    t_src = form.getlist("g_t_source")
+    t_grp = form.getlist("g_t_group")
+    t_frm = form.getlist("g_t_frames")
+    traffic = [
+        {"source": t_src[i] if i < len(t_src) else "",
+         "group": t_grp[i] if i < len(t_grp) else "",
+         "frames": t_frm[i] if i < len(t_frm) else ""}
+        for i in range(max(len(t_src), len(t_grp), len(t_frm)))
+    ]
+    return {"listening": listening, "traffic": traffic}
+
+
+# ======================================================================
 # JSON API
 # ======================================================================
 
@@ -281,6 +406,78 @@ def api_evaluate():
 @bp.get("/api/revisions")
 def api_revisions():
     return jsonify(service().storage.list_revisions(limit=100))
+
+
+@bp.get("/api/groups")
+def api_groups():
+    rev_id = request.args.get("revision_id", type=int)
+    result = service().list_groups(rev_id)
+    if not result.get("ok"):
+        return jsonify(result), 409
+    return jsonify(result)
+
+
+@bp.get("/api/groups/<int:slot>")
+def api_group_detail(slot):
+    svc = service()
+    rev_id = request.args.get("revision_id", type=int)
+    if rev_id is None:
+        active = svc.active_revision()
+        if active is None:
+            return jsonify(ok=False, code="no_published_config",
+                           message="SQLite 中还没有已发布配置"), 409
+        rev_id = active["id"]
+    try:
+        result = svc.group_detail(rev_id, slot)
+    except KeyError:
+        return jsonify(ok=False, code="invalid_input",
+                       message=f"组号 {slot} 不存在"), 404
+    return jsonify(ok=True, **result)
+
+
+@bp.post("/api/group-trial")
+def api_group_trial():
+    svc = service()
+    body = request.get_json(silent=True)
+    if not isinstance(body, dict):
+        return jsonify(ok=False, code="invalid_input",
+                       error={"message": "请求体必须是 JSON 对象"}), 400
+    rev_id = body.get("revision_id")
+    slot = body.get("slot")
+    try:
+        rev_id = int(rev_id)
+        slot = int(slot)
+    except (TypeError, ValueError):
+        return jsonify(ok=False, code="invalid_input",
+                       error={"message": "revision_id 与 slot 必须是整数"}), 400
+    result = svc.trial_group(
+        rev_id, slot,
+        body.get("listening") if isinstance(body.get("listening"), list) else [],
+        body.get("traffic") if isinstance(body.get("traffic"), list) else [])
+    if result.get("ok"):
+        return jsonify(result)
+    status = {"no_solution": 409, "invalid_input": 400,
+              "no_published_config": 409}.get(result.get("code"), 400)
+    return jsonify(result), status
+
+
+@bp.post("/api/group-confirm")
+def api_group_confirm():
+    svc = service()
+    body = request.get_json(silent=True) or {}
+    token = body.get("trial_token")
+    if not isinstance(token, str) or not token:
+        return jsonify(ok=False, code="invalid_input",
+                       error={"message": "trial_token 不能为空"}), 400
+    result = svc.confirm_group_publish(
+        token, simulate_fail=bool(body.get("simulate_fail", False)))
+    if result.get("ok"):
+        return jsonify(result), 201
+    status = {"active_version_changed": 409,
+              "publish_failed": 502,
+              "trial_not_found": 409,
+              "no_solution": 409}.get(result.get("code"), 400)
+    return jsonify(result), status
 
 
 # ======================================================================

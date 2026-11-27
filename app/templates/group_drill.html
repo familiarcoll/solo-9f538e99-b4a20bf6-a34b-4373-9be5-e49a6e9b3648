@@ -1,0 +1,262 @@
+{% extends "base.html" %}
+{% from "_macros.html" import port_chips, match_label %}
+{% block title %}单组试算 / 单组发布 · 组播硬件表演练台{% endblock %}
+
+{% block content %}
+<section class="active-banner">
+  {% if active %}
+  <div>
+    <div class="banner-title">
+      活动发布版
+      <span class="badge ok">v{{ active.version_no }}</span>
+      <span class="muted">#{{ active.id }} · 硬件表项 {{ active.entries }}/{{ active.hw_limit }}
+        · CPU 帧 {{ active.cpu_frames }}/{{ active.cpu_limit }}</span>
+    </div>
+    <div class="muted small" style="margin-top:6px">
+      单组试算只替换所选组的监听表与回放流量：组号、组数、硬件表项上限与回放 CPU 帧数上限全部沿用该版本。
+    </div>
+  </div>
+  {% else %}
+  <div class="banner-title">SQLite 中暂无已发布配置，无法进行单组试算。</div>
+  {% endif %}
+</section>
+
+{% if confirm_error %}
+<section class="panel error-panel">
+  <h3>确认下发失败，活动版本及其预算汇总保持不变</h3>
+  <p class="error-message">{{ confirm_error.message }}</p>
+  {% if confirm_error.code == 'active_version_changed' %}
+    <p class="keep-note">↩ 活动版已由
+      #{{ confirm_error.expected_revision_id }} 变为
+      #{{ confirm_error.active_revision_id }}，请重新试算后再确认。</p>
+  {% elif confirm_error.code == 'publish_failed' %}
+    <p class="keep-note">↩ 设备下发失败，未写入任何表项或汇总，继续使用当前活动版本。</p>
+  {% endif %}
+</section>
+{% endif %}
+
+{% if group_error %}
+<section class="panel error-panel"><p class="error-message">{{ group_error }}</p></section>
+{% endif %}
+
+{% if groups %}
+<section class="panel">
+  <div class="panel-head">
+    <h2>① 选择当前发布版的一个组</h2>
+    <form method="get" action="{{ url_for('web.group_drill_page') }}" class="inline-form">
+      <input type="hidden" name="revision_id" value="{{ target_id }}">
+      <label class="small muted">组号 / 组地址：</label>
+      <select name="slot" onchange="this.form.submit()">
+        {% for s in groups.slots %}
+        <option value="{{ s.slot }}"
+          {{ 'selected' if selected and selected.slot == s.slot else '' }}>
+          #{{ s.slot }} · {{ s.group }}
+        </option>
+        {% endfor %}
+      </select>
+    </form>
+  </div>
+  <p class="muted small">
+    组数 G = <b>{{ groups.group_count }}</b> ·
+    h = ⌈log₂ G⌉ = <b>{{ groups.tree_height }}</b> ·
+    试算读取上限 <b>{{ groups.read_limit }}</b> 份（清单 1 + 未改部分预算汇总至多 {{ groups.tree_height }} 份{% if groups.tree_height >= 1 %} + 组明细 1{% endif %}） ·
+    单组发布至多新增/改写 <b>{{ groups.write_limit }}</b> 份预算汇总
+    （实际只写根到叶路径 {{ groups.tree_height + 1 }} 份，h+1 ≤ 3h+3；未改节点沿版本链继承，包内容按哈希复用）。
+  </p>
+
+  {% if selected %}
+  {% set detail = selected.detail %}
+  <h3 class="section-title">组 #{{ selected.slot }} · <code>{{ selected.group }}</code> 当前明细</h3>
+  <div class="trial-cols">
+    <div>
+      <div class="small muted">监听表（{{ detail.listening|length }} 行）</div>
+      <table class="data-table">
+        <thead><tr><th>源</th><th>端口</th></tr></thead>
+        <tbody>
+        {% for e in detail.listening %}
+          <tr><td><code>{{ e.source or '*' }}</code></td><td>{{ port_chips(e.ports) }}</td></tr>
+        {% else %}<tr><td colspan="2" class="muted">无</td></tr>{% endfor %}
+        </tbody>
+      </table>
+    </div>
+    <div>
+      <div class="small muted">回放流量（{{ detail.traffic|length }} 条）</div>
+      <table class="data-table">
+        <thead><tr><th>源</th><th>帧数</th></tr></thead>
+        <tbody>
+        {% for f in detail.traffic %}
+          <tr><td><code>{{ f.source }}</code></td><td>{{ f.frames }}</td></tr>
+        {% else %}<tr><td colspan="2" class="muted">无</td></tr>{% endfor %}
+        </tbody>
+      </table>
+    </div>
+  </div>
+
+  <form method="post" action="{{ url_for('web.group_drill_trial_form') }}" id="group-trial-form">
+    <input type="hidden" name="revision_id" value="{{ target_id }}">
+    <input type="hidden" name="slot" value="{{ selected.slot }}">
+
+    <h3 class="section-title">② 替换该组监听表（每行组地址须为 {{ selected.group }}）</h3>
+    <table class="grid-table" id="g-listening-table">
+      <thead>
+      <tr><th style="width:30%">源 IP（留空或 * 为任意源）</th>
+          <th style="width:30%">组地址</th>
+          <th>接收端口（逗号分隔）</th><th style="width:46px"></th></tr>
+      </thead>
+      <tbody>
+      {% set prefill_l = form_prefill.listening if form_prefill else detail.listening %}
+      {% for row in prefill_l %}
+      <tr class="gl-row">
+        <td><input name="g_l_source" value="{{ row.source or '' }}" placeholder="* 或 10.0.0.1"></td>
+        <td><input name="g_l_group" value="{{ row.group }}" placeholder="{{ selected.group }}"></td>
+        <td><input name="g_l_ports" value="{{ row.ports | join(', ') if row.ports is iterable and row.ports is not string else row.ports }}" placeholder="1,2,3"></td>
+        <td><button type="button" class="btn tiny danger g-row-del">删</button></td>
+      </tr>
+      {% endfor %}
+      </tbody>
+    </table>
+    <button type="button" class="btn ghost tiny" id="g-add-listening">+ 添加监听行</button>
+
+    <h3 class="section-title">③ 替换该组回放流量（每条组地址须为 {{ selected.group }}）</h3>
+    <table class="grid-table" id="g-traffic-table">
+      <thead>
+      <tr><th style="width:34%">源 IP</th><th style="width:30%">组地址</th>
+          <th style="width:22%">帧数</th><th style="width:46px"></th></tr>
+      </thead>
+      <tbody>
+      {% set prefill_t = form_prefill.traffic if form_prefill else detail.traffic %}
+      {% for row in prefill_t %}
+      <tr class="gt-row">
+        <td><input name="g_t_source" value="{{ row.source }}" placeholder="10.0.0.1"></td>
+        <td><input name="g_t_group" value="{{ row.group }}" placeholder="{{ selected.group }}"></td>
+        <td><input name="g_t_frames" value="{{ row.frames }}" placeholder="1000" inputmode="numeric"></td>
+        <td><button type="button" class="btn tiny danger g-row-del">删</button></td>
+      </tr>
+      {% endfor %}
+      </tbody>
+    </table>
+    <button type="button" class="btn ghost tiny" id="g-add-traffic">+ 添加流量行</button>
+
+    <div class="form-actions">
+      <button type="submit" class="btn primary big">试算（不扫未改组明细）</button>
+      <span class="muted small">有解则列出整张硬件表：先取表项最少的方案，再取回放 CPU 帧数最少的；无解直接提示。</span>
+    </div>
+  </form>
+  {% endif %}
+</section>
+{% endif %}
+
+{% if trial_error %}
+<section class="panel error-panel">
+  <h3>试算请求无效</h3>
+  <p class="error-message">{{ trial_error }}</p>
+</section>
+{% endif %}
+
+{% if trial and not trial.feasible %}
+<section class="panel error-panel">
+  <h3>无解：替换后两项上限无法同时守住</h3>
+  <p class="error-message">{{ trial.message }}</p>
+  <div class="banner-stats">
+    <span>硬件上限 <b>{{ trial.limits.hw }}</b> 条</span>
+    <span>CPU 上限 <b>{{ trial.limits.cpu }}</b> 帧</span>
+    <span>本次实读 <b>{{ trial.read_actual }}</b> / 上限 {{ trial.read_limit }} 份</span>
+  </div>
+  <p class="keep-note">↩ 未产生新版本，活动版本保持不变。</p>
+</section>
+{% endif %}
+
+{% if trial and trial.feasible %}
+<section class="panel ok-panel">
+  <h2>试算有解 · 整版硬件表（尚未下发）</h2>
+  <div class="summary-cards">
+    <div class="card"><span>硬件表项</span><b>{{ trial.entries }}</b>
+      <div class="small muted">上限 {{ trial.limits.hw }}</div></div>
+    <div class="card cpu"><span>回放 CPU 帧</span><b>{{ trial.cpu_frames }}</b>
+      <div class="small muted">上限 {{ trial.limits.cpu }}</div></div>
+    <div class="card {{ 'ok' if trial.read_within_limit else 'bad' }}">
+      <span>实读份数</span><b>{{ trial.read_actual }} / {{ trial.read_limit }}</b>
+      <div class="small muted">清单 {{ trial.read_breakdown.manifests }} ·
+        预算汇总 {{ trial.read_breakdown.budget_summaries }} ·
+        组明细 {{ trial.read_breakdown.group_details }}</div>
+    </div>
+  </div>
+  <p class="muted small">
+    基于活动版 #{{ trial.revision_id }}（v{{ trial.version }}）替换组
+    #{{ trial.slot }} · <code>{{ trial.group }}</code>；组数 G={{ trial.group_count }}，
+    h=⌈log₂ G⌉={{ trial.tree_height }}。未参与回放的源仍按监听表转发（全源审计已通过）。
+  </p>
+
+  <table class="data-table">
+    <thead><tr><th>#</th><th>匹配</th><th>源</th><th>组</th><th>动作 / 出端口</th></tr></thead>
+    <tbody>
+    {% for rule in trial.rules %}
+      <tr>
+        <td class="muted">{{ loop.index }}</td>
+        <td>{{ match_label('S,G' if rule.source else '*,G') }}</td>
+        <td><code>{{ rule.source or '*（任意源）' }}</code></td>
+        <td><code>{{ rule.group }}</code></td>
+        <td>{% if rule.action == 'cpu' %}<span class="badge cpu">交 CPU</span>
+            {% else %}{{ port_chips(rule.ports) }}{% endif %}</td>
+      </tr>
+    {% else %}
+      <tr><td colspan="5" class="muted">硬件表为空：全部未命中交 CPU，由监听表转发。</td></tr>
+    {% endfor %}
+    </tbody>
+  </table>
+
+  <form method="post" action="{{ url_for('web.group_drill_confirm_form') }}" class="trial-form" style="margin-top:14px">
+    <input type="hidden" name="trial_token" value="{{ trial.trial_token }}">
+    <label class="check-label">
+      <input type="checkbox" name="simulate_fail" value="1">
+      模拟设备下发失败（验证失败后活动版与汇总不变）
+    </label>
+    <div class="form-actions">
+      <button type="submit" class="btn primary big">确认下发试算所得整表</button>
+      <span class="muted small">若确认时活动版已变化，将提示重算，不会下发。</span>
+    </div>
+  </form>
+</section>
+{% endif %}
+{% endblock %}
+
+{% block scripts %}
+<script>
+(function () {
+  "use strict";
+  function esc(v) {
+    return String(v == null ? "" : v)
+      .replace(/&/g, "&amp;").replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+  }
+  function row(prefix, values) {
+    var tr = document.createElement("tr");
+    tr.className = prefix === "g_l" ? "gl-row" : "gt-row";
+    if (prefix === "g_l") {
+      tr.innerHTML =
+        '<td><input name="g_l_source" placeholder="* 或 10.0.0.1" value="' + esc(values.source) + '"></td>' +
+        '<td><input name="g_l_group" placeholder="组地址" value="' + esc(values.group) + '"></td>' +
+        '<td><input name="g_l_ports" placeholder="1,2,3" value="' + esc(values.ports) + '"></td>' +
+        '<td><button type="button" class="btn tiny danger g-row-del">删</button></td>';
+    } else {
+      tr.innerHTML =
+        '<td><input name="g_t_source" placeholder="10.0.0.1" value="' + esc(values.source) + '"></td>' +
+        '<td><input name="g_t_group" placeholder="组地址" value="' + esc(values.group) + '"></td>' +
+        '<td><input name="g_t_frames" inputmode="numeric" placeholder="1000" value="' + esc(values.frames) + '"></td>' +
+        '<td><button type="button" class="btn tiny danger g-row-del">删</button></td>';
+    }
+    return tr;
+  }
+  document.addEventListener("click", function (ev) {
+    if (ev.target.id === "g-add-listening")
+      document.querySelector("#g-listening-table tbody").appendChild(row("g_l", {}));
+    if (ev.target.id === "g-add-traffic")
+      document.querySelector("#g-traffic-table tbody").appendChild(row("g_t", {}));
+    if (ev.target.classList.contains("g-row-del")) {
+      var tr = ev.target.closest("tr");
+      if (tr) tr.remove();
+    }
+  });
+})();
+</script>
+{% endblock %}

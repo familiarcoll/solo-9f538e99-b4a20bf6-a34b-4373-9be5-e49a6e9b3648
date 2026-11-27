@@ -20,6 +20,8 @@
     <nav class="nav">
       <a href="{{ url_for('web.dashboard') }}"
          class="{{ 'active' if request.endpoint == 'web.dashboard' else '' }}">演练提交</a>
+      <a href="{{ url_for('web.group_drill_page') }}"
+         class="{{ 'active' if request.endpoint and request.endpoint.startswith('web.group_drill') else '' }}">单组试算</a>
       <a href="{{ url_for('web.rules_page') }}"
          class="{{ 'active' if request.endpoint == 'web.rules_page' else '' }}">已装规则</a>
       <a href="{{ url_for('web.replay_page') }}"

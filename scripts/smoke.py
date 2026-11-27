@@ -141,6 +141,43 @@ def main():
     check("(10.1.1.2,239.1.1.1) 为重端口例外 -> cpu 动作",
           rules.get(("10.1.1.2", "239.1.1.1"), {}).get("action") == "cpu")
 
+    # 6) Single-group incremental trial / confirm with read & write budgets.
+    _, live = call("GET", "/healthz")
+    live_id = live.get("active_revision_id")
+    st, groups = call("GET", f"/api/groups?revision_id={live_id}")
+    check("分组元数据可读（旧版首次物化）",
+          st == 200 and groups.get("group_count", 0) >= 1)
+    if st == 200 and groups.get("slots"):
+        g0 = groups["slots"][0]["group"]
+        read_limit = groups["read_limit"]
+        st, trial = call("POST", "/api/group-trial", {
+            "revision_id": live_id, "slot": 0,
+            "listening": [{"source": None, "group": g0, "ports": ["7", "8"]}],
+            "traffic": [{"source": "10.20.0.1", "group": g0, "frames": 60}],
+        })
+        check("单组试算有解并回显整张表",
+              st == 200 and trial.get("feasible") and trial.get("rules"))
+        check("试算实读份数 <= ceil(log2 G)+2",
+              trial.get("read_actual", 99) <= read_limit,
+              f"{trial.get('read_actual')} <= {read_limit}")
+        token = trial.get("trial_token")
+        st, confirmed = call("POST", "/api/group-confirm",
+                             {"trial_token": token})
+        check("单组确认下发 201 且写份数 <= 3h+3",
+              st == 201 and confirmed.get("ok")
+              and confirmed.get("summaries_written", 99)
+              <= confirmed.get("write_limit", 0))
+        # A token is single-use; re-confirming must be rejected.
+        st2, again = call("POST", "/api/group-confirm",
+                          {"trial_token": token})
+        check("一次性 token 重复确认被拒",
+              st2 in (400, 409) and not again.get("ok"))
+        # Replay the new revision stays correct.
+        new_id = confirmed.get("revision_id")
+        st, rep2 = call("POST", "/api/replay", {"revision_id": new_id})
+        check("单组发布后整轮回放仍全部正确",
+              st == 200 and rep2.get("all_correct"))
+
     print()
     if failures:
         print(f"SMOKE FAILED: {len(failures)} check(s): {failures}")
